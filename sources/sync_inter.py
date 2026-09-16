@@ -33,10 +33,13 @@ from glyphsLib.classes import (
     GSFontInfoValue,
 )
 from glyphsLib.types import Point
+from glyphsLib.glyphdata import get_glyph
+from glyphsLib.builder.tokens import TokenExpander
 from glyphsLib.writer import Writer
 import openstep_plist
 from ufoLib2 import Font
 from ufomerge.scaler import scale_ufo
+from ufomerge.layout import LayoutSubsetter
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -100,7 +103,7 @@ SYNC_STATE_KEY = "com.quiple.Astr.interSync"
 IMPORTED_GLYPH_KEY = "com.quiple.Astr.interGlyph"
 REMOVED_UNICODES_KEY = "com.quiple.Astr.interRemovedUnicodes"
 DISPLAY_MASTER_NAMESPACE = uuid.UUID("899f9541-4354-42f3-9582-fdf66f401235")
-SYNC_STATE_VERSION = 13
+SYNC_STATE_VERSION = 16
 Weight = int | float
 WEIGHT_DECIMAL_PLACES = 6
 GEOMETRY_DECIMAL_PLACES = 6
@@ -770,6 +773,114 @@ def _remove_previous_inter_glyphs(font, state: dict) -> None:
         if removed:
             glyph.unicodes = list(dict.fromkeys([*glyph.unicodes, *removed]))
             del glyph.userData[REMOVED_UNICODES_KEY]
+
+
+def _is_latin_or_number(glyph) -> bool:
+    # GlyphData identifies unencoded ligatures as well as Unicode characters.
+    # Fall back to the base name for alternate suffixes unknown to GlyphData.
+    info = get_glyph(glyph.name, unicodes=glyph.unicodes)
+    base = get_glyph(glyph.name.split(".")[0])
+    script = glyph.script or info.script or base.script
+    category = glyph.category or info.category or base.category
+    return script == "latin" or category == "Number"
+
+
+def _prune_removed_glyph_layout(font, missing: set[str], available: set[str]) -> None:
+    if not missing:
+        return
+
+    def references(code):
+        return set(re.findall(r"[\w.-]+", re.sub(r"#.*", "", code)))
+
+    # Feature prefixes can define shared lookups. Do not silently leave one
+    # pointing at a deleted glyph if the upstream source gains such a prefix.
+    for prefix in font.featurePrefixes:
+        if missing & references(prefix.code):
+            raise ValueError(f"Removed Asta glyphs are referenced by prefix {prefix.name}")
+    affected_classes = {
+        item.name for item in font.classes if missing & references(item.code)
+    }
+    while True:
+        expanded = affected_classes | {
+            item.name for item in font.classes
+            if affected_classes & references(item.code)
+        }
+        if expanded == affected_classes:
+            break
+        affected_classes = expanded
+    affected = [item for item in font.features
+                if (missing | affected_classes) & references(item.code)]
+    expander = TokenExpander(font, font.masters[0])
+    context = "\n".join(
+        [f"@{item.name} = [{expander.expand(item.code)}];" for item in font.classes]
+        + [expander.expand(item.code) for item in font.featurePrefixes]
+    )
+    for feature in affected:
+        parsed = Parser(
+            StringIO(context + f"\nfeature {feature.name} {{\n"
+                     + expander.expand(feature.code) + f"\n}} {feature.name};"),
+            glyphNames=available | missing,
+        ).parse()
+        # Inline class references before subsetting. This preserves paired
+        # substitution classes without introducing shared, renamed classes.
+        block = parsed.statements[-1]
+        def inline_classes(value):
+            if isinstance(value, ast.GlyphClassName):
+                return ast.GlyphClass(list(value.glyphSet()), location=value.location)
+            if isinstance(value, ast.Element):
+                for key, child in vars(value).items():
+                    setattr(value, key, inline_classes(child))
+            elif isinstance(value, list):
+                return [inline_classes(child) for child in value]
+            elif isinstance(value, tuple):
+                return tuple(inline_classes(child) for child in value)
+            return value
+
+        inline_classes(block)
+        subset = ast.FeatureFile()
+        subset.statements = [block]
+        LayoutSubsetter(available, dropped_lookups=[]).subset(subset)
+        if not subset.statements:
+            font.features.remove(feature)
+        else:
+            feature.code = "\n".join(statement.asFea() for statement in block.statements)
+    for item in font.classes:
+        if item.name in affected_classes:
+            item.code = " ".join(
+                name for name in expander.expand(item.code).split() if name not in missing
+            )
+
+
+def _remove_astr_latin_and_numbers(font, replacement_names: set[str]) -> set[str]:
+    removed = [glyph for glyph in font.glyphs
+               if not glyph.userData.get(IMPORTED_GLYPH_KEY) and _is_latin_or_number(glyph)]
+    names = {glyph.name for glyph in removed}
+    if not names:
+        return names
+    missing = names - replacement_names
+    retained = [glyph for glyph in font.glyphs if glyph.name not in names]
+    for glyph in retained:
+        for layer in glyph.layers:
+            layers = [layer] + ([layer._background] if layer._background else [])
+            for source in layers:
+                for component in source.components:
+                    if component.name in missing:
+                        raise ValueError(
+                            f"Cannot remove {component.name}: used by {glyph.name}"
+                        )
+    available = {glyph.name for glyph in retained} | replacement_names
+    _prune_removed_glyph_layout(font, missing, available)
+    # Discard kerning owned by the removed glyphs; Inter supplies its own.
+    keys = {key for glyph in removed for key in (glyph.name, glyph.id)}
+    retained_groups = {key for glyph in retained for key in _kerning_group_keys(glyph)}
+    keys.update({key for glyph in removed for key in _kerning_group_keys(glyph)} - retained_groups)
+    _purge_kerning(font, keys)
+    font.glyphs.setter(retained)
+    order = font.customParameters["glyphOrder"]
+    if order is not None:
+        font.customParameters["glyphOrder"] = [name for name in order if name not in missing]
+    print(f"Removed {len(names)} Asta Latin/number glyphs before Inter merge.", flush=True)
+    return names
 
 
 def _normalize_geometry(value: int | float) -> int | float:
@@ -1571,6 +1682,16 @@ def _replace_master_layers(
         )
 
 
+def _clean_glyph_order(font) -> None:
+    """Keep the custom ordering, but discard names absent from the final font."""
+    names = {glyph.name for glyph in font.glyphs}
+    # Name-based access hides disabled parameters. Iterate the stored objects
+    # so disabled (and duplicate) entries are cleaned without enabling them.
+    for parameter in font.customParameters:
+        if parameter.name == "glyphOrder":
+            parameter.value = [name for name in parameter.value if name in names]
+
+
 def _merge_glyphs(
     font,
     inter_font,
@@ -1627,6 +1748,7 @@ def _merge_glyphs(
             merged.append(inter_by_name[glyph.name])
             seen.add(glyph.name)
     font.glyphs.setter(merged)
+    _clean_glyph_order(font)
 
     state["importedGlyphs"] = list(inter_by_name)
     state["mergedGlyphOrder"] = [glyph.name for glyph in merged]
@@ -1676,6 +1798,7 @@ def merge_into_astr(
         and changed_master_ids
         and not replace_all
         and not baseline_changed
+        and int(state.get("version", 0)) >= SYNC_STATE_VERSION
     ):
         print(
             "Replacing Inter data only in changed Astr masters: "
@@ -1696,6 +1819,7 @@ def merge_into_astr(
         _purge_kerning(font, kerning_keys, changed_master_ids)
         _merge_kerning(font, inter_font, master_map, changed_master_ids)
         _extend_inter_contextual_case(font)
+        _clean_glyph_order(font)
         state["version"] = SYNC_STATE_VERSION
         state["repositoryCommit"] = commit
         state["settings"] = deepcopy(settings)
@@ -1710,6 +1834,7 @@ def merge_into_astr(
     }
     _restore_layout(font, state)
     _remove_previous_inter_glyphs(font, state)
+    _remove_astr_latin_and_numbers(font, incoming_names)
     _shift_astr_owned_glyphs(
         font,
         state,
@@ -2004,6 +2129,16 @@ def write_glyphs_package(
 
 
 def validate_merged_font(font, commit: str, settings: dict) -> None:
+    unknown_order_names = {
+        name for parameter in font.customParameters if parameter.name == "glyphOrder"
+        for name in parameter.value
+    } - {glyph.name for glyph in font.glyphs}
+    if unknown_order_names:
+        raise ValueError(f"glyphOrder contains missing glyphs: {sorted(unknown_order_names)}")
+    remaining = [glyph.name for glyph in font.glyphs
+                 if not glyph.userData.get(IMPORTED_GLYPH_KEY) and _is_latin_or_number(glyph)]
+    if remaining:
+        raise ValueError(f"Asta Latin/number glyphs survived Inter merge: {remaining}")
     master_weights = tuple(settings["masterWeights"])
     export_weights = tuple(settings["exportWeights"])
     text_master_specs = _master_specs(master_weights)
