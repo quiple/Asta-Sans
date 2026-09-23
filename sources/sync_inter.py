@@ -103,7 +103,7 @@ SYNC_STATE_KEY = "com.quiple.Astr.interSync"
 IMPORTED_GLYPH_KEY = "com.quiple.Astr.interGlyph"
 REMOVED_UNICODES_KEY = "com.quiple.Astr.interRemovedUnicodes"
 DISPLAY_MASTER_NAMESPACE = uuid.UUID("899f9541-4354-42f3-9582-fdf66f401235")
-SYNC_STATE_VERSION = 16
+SYNC_STATE_VERSION = 17
 Weight = int | float
 WEIGHT_DECIMAL_PLACES = 6
 GEOMETRY_DECIMAL_PLACES = 6
@@ -1454,9 +1454,17 @@ def _extend_inter_contextual_case(font) -> None:
 # Bound only the intervening punctuation, not the length of either word.
 # A finite bound is required by OpenType chaining contexts.
 CONTEXTUAL_GAP_LIMIT = 8
+# Pair matching stays within Inter's original six-glyph budget. Outside it,
+# neither delimiter changes; never infer the two ends independently.
+DELIMITER_CONTENT_LIMIT = 6
+DELIMITER_PREFIX = "Astr paired delimiters"
+DELIMITER_LOOKUP = """lookup ASTR_RaiseDelimiter {
+    sub [parenleft bracketleft braceleft parenright bracketright braceright]
+        by [parenleft.case bracketleft.case braceleft.case parenright.case bracketright.case braceright.case];
+} ASTR_RaiseDelimiter;"""
 
 
-def _render_astr_contextual_case(calt) -> str:
+def _render_astr_contextual_case(calt, font) -> str:
     def members(name):
         match = re.search(rf"@{name}\s*=\s*\[([^]]+)\];", calt.code)
         if match is None:
@@ -1479,6 +1487,11 @@ def _render_astr_contextual_case(calt) -> str:
 
     glyph_class("ASTR_HANGUL", [HANGUL_SYLLABLE_TOKEN])
     glyph_class("ASTR_CJK_BRACKETS", [CJK_BRACKET_TOKEN])
+    # Match complete contents, including Hangul, without crossing another
+    # parenthesis/bracket/brace. Inter's @All omits Hangul and includes delimiters.
+    content = [name for name in font.classes["All"].code.split()
+               if name.split(".")[0] not in delimiters]
+    glyph_class("ASTR_PAIR_CONTENT", content + [HANGUL_SYLLABLE_TOKEN, HANGUL_COMPATIBILITY_JAMO_TOKEN])
     for name, glyphs in (("OPEN", openers), ("CLOSE", closers),
                          ("SYMBOL", symbols), ("UNARY", unary)):
         glyph_class("ASTR_" + name, glyphs)
@@ -1495,22 +1508,15 @@ def _render_astr_contextual_case(calt) -> str:
                 "quotesinglbase", "quotedblbase"])
 
     lines += ["lookup ASTR_Delimiters useExtension {", "    lookupflag IgnoreMarks;"]
-    # Retain Inter's short-pair convention, e.g. (Hangul), while keeping
-    # capitalized Latin annotations after Hangul low regardless of length.
+    # Both referenced single substitutions run only after the complete pair
+    # matches. Excluding delimiters from the contents prevents crossing pairs.
     lines.append("    ignore sub @ASTR_HANGUL @ASTR_OPEN' @UC @LC;")
-    for opener, closer in zip(openers, closers):
-        for count in range(2, 7):
-            lines.append(f"    ignore sub {opener} {'@All ' * count}{closer}';")
     lines.append("    ignore sub @ASTR_LC @ASTR_OPEN' @ASTR_UC;")
-    for count in range(4):
-        lines.append("    sub @ASTR_OPEN' " + "@ASTR_OPEN " * count
-                     + "@ASTR_UC by @ASTR_OPEN_CASE;")
-    lines.append("    sub @ASTR_UC @ASTR_CLOSE' by @ASTR_CLOSE_CASE;")
-    lines.append("    sub @ASTR_CLOSE_CASE @ASTR_CLOSE' by @ASTR_CLOSE_CASE;")
     for opener, closer in zip(openers, closers):
-        for count in range(2, 7):
-            lines.append(f"    sub {mapping[opener]} {'@All ' * count}"
-                         f"{closer}' by {mapping[closer]};")
+        for count in range(1, DELIMITER_CONTENT_LIMIT + 1):
+            content = "@ASTR_PAIR_CONTENT' " * (count - 1)
+            lines.append(f"    sub {opener}' lookup ASTR_RaiseDelimiter "
+                         f"@ASTR_UC' {content}{closer}' lookup ASTR_RaiseDelimiter;")
     lines.append("} ASTR_Delimiters;")
 
     lines += ["lookup ASTR_ContextualSymbols useExtension {",
@@ -1545,6 +1551,22 @@ def _render_astr_contextual_case(calt) -> str:
 
 
 def _fix_astr_contextual_punctuation(font, calt) -> None:
+    # A global lookup definition is referenced only by complete-pair rules;
+    # defining it inside calt would also apply it unconditionally.
+    prefix = next((p for p in font.featurePrefixes if p.name == DELIMITER_PREFIX), None)
+    if prefix is None:
+        prefix = GSFeaturePrefix(DELIMITER_PREFIX, DELIMITER_LOOKUP)
+        font.featurePrefixes.append(prefix)
+    prefix.code = DELIMITER_LOOKUP
+    # Layout restoration reorders imported prefixes. Keep this definition last
+    # on both fresh initialization and repeated synchronization.
+    font.featurePrefixes.remove(prefix)
+    font.featurePrefixes.append(prefix)
+    # Inter's smiley rule can otherwise raise a closing delimiter on its own.
+    calt.code = re.sub(
+        r"(?m)^ *sub \[colon colon\.case\] \[@DASH_ANY minus minus\.case bullet\] "
+        r"parenright' by parenright\.case;\n", "", calt.code,
+    )
     # U+2329/U+232A normalize to U+3008/U+3009; retain Asta's outlines.
     for name, unicode_value in (("angleLeft", "3008"), ("angleRight", "3009")):
         glyph = font.glyphs[name]
@@ -1570,7 +1592,7 @@ def _fix_astr_contextual_punctuation(font, calt) -> None:
     if not separator or tail.count("# END case") != 1:
         raise ValueError("Inter calt case section has changed")
     _, after = tail.split("# END case", 1)
-    calt.code = before + _render_astr_contextual_case(calt) + after
+    calt.code = before + _render_astr_contextual_case(calt, font) + after
 
 
 def _kerning_group_keys(glyph) -> set[str]:
@@ -2165,6 +2187,8 @@ def validate_merged_font(font, commit: str, settings: dict) -> None:
         HANGUL_COMPATIBILITY_JAMO_TOKEN,
         CJK_BRACKET_TOKEN,
         "lookup ASTR_Delimiters useExtension",
+        "@ASTR_PAIR_CONTENT",
+        "lookup ASTR_RaiseDelimiter",
         "lookup ASTR_ContextualSymbols useExtension",
     )
     if calt is None or any(item not in calt.code for item in expected_contextual_code):
@@ -2172,6 +2196,9 @@ def validate_merged_font(font, commit: str, settings: dict) -> None:
             "Inter calt does not map Hangul syllables to contextual uppercase "
             "and compatibility jamo to contextual lowercase"
         )
+    if not any(p.name == DELIMITER_PREFIX and p.code == DELIMITER_LOOKUP
+               for p in font.featurePrefixes):
+        raise ValueError("Astr paired delimiter lookup is missing or outdated")
     axis_mappings = font.customParameters["Axis Mappings"] or {}
     if axis_mappings.get("wght") != _weight_axis_mapping(export_weights):
         raise ValueError("The Astr wght axis mapping does not match its exports")
